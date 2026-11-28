@@ -1,29 +1,29 @@
-# When a missing update made the sell side disappear
+# Fixing a live order book that looked healthy after losing data
 
-A BTC/USDT order book lost one message. The next price update still arrived, and the screen showed a green bid at 60,000.00 with an empty sell side. A reader could reasonably infer that the market had changed. The client had actually lost track of it.
+The BTC/USDT order book shows buy and sell orders side by side. Colour and volume bars make it easy to scan. I wanted to preserve that clarity when the data feed was interrupted. In the existing app, one missed update could leave a single green bid beside an empty sell column. To someone reading the screen, it looked as though all the sellers had withdrawn their orders.
 
-These screenshots show the order-book panel from two local builds of the app. Both received the same controlled feed. Prices and quantities are fixtures.
+## How I isolated the problem
 
-## What the reader saw
+I replayed a small book with four bids and four asks, deliberately skipped update 102, and watched the next two messages arrive. The app detected the gap at 103 and cleared its local book. Update 104 changed the quantity of one bid. That one change was enough to make a green row appear again.
 
-| Before the gap | Original behaviour after the gap |
+| Before the interruption | Original app after update 104 |
 | --- | --- |
-| ![Four bids and four asks before the interruption](01-healthy.png) | ![A single green bid remains beside an empty ask column](02-before.png) |
+| ![Four bids and four asks](01-healthy.png) | ![One green bid at 60,000.00 and an empty sell column](02-before.png) |
 
-The first frame has four bids and four asks. Update 102 is deliberately withheld. When 103 arrives, the old client detects the gap and clears both columns. Update 104 changes the quantity at a single price. The client paints that bid with its usual green styling, even though it can no longer account for the other rows. Watching the numbers move would give a reviewer little reason to suspect a feed problem.
+The clue was the empty sell column. Update 104 only touched a buy order. It said nothing about the sellers, yet every sell order had disappeared from view.
 
-## The interaction decision
+## How I designed recovery
 
-A price row makes two claims at once: this level exists, and it belongs alongside the other levels on screen. A single fresh message supports only the first claim. Greying out the panel alone would leave an ambiguity the interface already has on a quiet feed. I chose to hide the unverified levels and explain the interruption in the space where the reader is looking.
+I treated the gap as a distinct state in the interface. As soon as the app loses the sequence, it hides the price rows and displays **Synchronizing order book…** above the two columns. I kept the headings and row layout in place so the reader can keep their eye on the same part of the screen.
 
-| While the snapshot is pending | After reconciliation |
+Behind that message, the app buffers incoming updates and fetches a fresh snapshot. It applies the updates in sequence and reveals both sides together once it can account for every change. If another gap remains, the recovery message stays in place.
+
+| While the snapshot is pending | Same feed after recovery |
 | --- | --- |
-| ![Both columns show placeholders under the status Synchronizing order book](03-recovering.png) | ![Four bids and three asks return, with 0.75 at the best bid and 60,002.00 at the best ask](04-recovered.png) |
+| ![The synchronization message above placeholders for bids and asks](03-recovering.png) | ![Four bids and three asks, with a best bid quantity of 0.75](04-recovered.png) |
 
-The recovery message stays visible while updates accumulate. The fresh snapshot in this replay includes a real removal: the ask at 60,001.00 has gone. Replaying update 104 sets the best bid quantity to 0.75. The reader sees those two changes together with the untouched levels. No refresh or pair switch is needed.
+## What changed for the reader
 
-## What makes the display trustworthy again
+In the final frame, the best bid at 60,000.00 has a quantity of **0.75**. On the sell side, only the ask at 60,001.00 has disappeared. The other three are visible, including the new best ask at 60,002.00. The panel recovered on its own, and the reader could see when the figures were ready to use again.
 
-The client opens the depth stream and buffers events while fetching a snapshot. It skips updates the snapshot already covers, then applies the remaining events in sequence. Any gap keeps the panel in recovery until a newer snapshot bridges it. Disconnecting or switching pairs invalidates the pending request so a late response cannot repaint the wrong book.
-
-The trade-off is a brief interval without prices. Its end is tied to a verifiable condition: every displayed level belongs to a book the client can reconstruct through the latest processed update.
+The four screenshots come from two local builds of the application replaying the same controlled BTC/USDT fixture.
