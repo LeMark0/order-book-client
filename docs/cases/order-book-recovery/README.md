@@ -1,29 +1,25 @@
-# Fixing a live order book that looked healthy after losing data
+# Why the sell orders disappeared
 
-The BTC/USDT order book shows buy and sell orders side by side. Colour and volume bars make it easy to scan. I wanted to preserve that clarity when the data feed was interrupted. In the existing app, one missed update could leave a single green bid beside an empty sell column. To someone reading the screen, it looked as though all the sellers had withdrawn their orders.
+One update changed the quantity on a single buy order. On screen, that bid showed up in green and every sell order had disappeared. I wanted to find out how a change on one side of the book could affect the other.
 
-## How I isolated the problem
+## Reproducing the bug
 
-I replayed a small book with four bids and four asks, deliberately skipped update 102, and watched the next two messages arrive. The app detected the gap at 103 and cleared its local book. Update 104 changed the quantity of one bid. That one change was enough to make a green row appear again.
+I started with four bids and four asks. I skipped update 102 and let the next two through. When update 103 arrived, the app spotted the gap and cleared the book. Update 104 contained just one bid. The app drew that row and left the rest of the book empty.
 
-| Before the interruption | Original app after update 104 |
+| Before the gap | After update 104 |
 | --- | --- |
-| ![Four bids and four asks](01-healthy.png) | ![One green bid at 60,000.00 and an empty sell column](02-before.png) |
+| ![Four bids and four asks](01-healthy.png) | ![One green bid and an empty sell column](02-before.png) |
 
-The clue was the empty sell column. Update 104 only touched a buy order. It said nothing about the sellers, yet every sell order had disappeared from view.
+## What I changed
 
-## How I designed recovery
+An empty sell column looks like there are no sellers. Once the app misses an update, it has no way to tell how many sell orders are still there. I made it hide the prices and show **Synchronizing order book…** above the columns while it catches up.
 
-I treated the gap as a distinct state in the interface. As soon as the app loses the sequence, it hides the price rows and displays **Synchronizing order book…** above the two columns. I kept the headings and row layout in place so the reader can keep their eye on the same part of the screen.
+The app requests a fresh copy of the book and saves updates as they arrive. Once it can apply them in order without a gap, it shows both sides again.
 
-Behind that message, the app buffers incoming updates and fetches a fresh snapshot. It applies the updates in sequence and reveals both sides together once it can account for every change. If another gap remains, the recovery message stays in place.
-
-| While the snapshot is pending | Same feed after recovery |
+| Waiting for fresh data | Back in sync |
 | --- | --- |
-| ![The synchronization message above placeholders for bids and asks](03-recovering.png) | ![Four bids and three asks, with a best bid quantity of 0.75](04-recovered.png) |
+| ![Sync message above the empty rows](03-recovering.png) | ![Four bids and three asks after recovery](04-recovered.png) |
 
-## What changed for the reader
+I ran the same sequence again. Only one ask had actually gone, the one at 60,001.00. The other three were back on screen, and the bid at 60,000.00 showed its updated quantity of 0.75. The panel recovered without a page refresh.
 
-In the final frame, the best bid at 60,000.00 has a quantity of **0.75**. On the sell side, only the ask at 60,001.00 has disappeared. The other three are visible, including the new best ask at 60,002.00. The panel recovered on its own, and the reader could see when the figures were ready to use again.
-
-The four screenshots come from two local builds of the application replaying the same controlled BTC/USDT fixture.
+Screenshots are from local builds using the same set of sample BTC/USDT updates.
