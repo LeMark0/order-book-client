@@ -22,8 +22,13 @@ export const fetchSymbolsStatistics = async (): Promise<SymbolStatistics[]> => {
 export const fetchDepthSnapshot = async (
   symbol: string,
   limit: number = 5000,
+  signal?: AbortSignal,
 ): Promise<DepthSnapshot> => {
-  const response = await axios.get(`${BASE_URL}/depth`, { params: { symbol, limit } })
+  const response = await axios.get(`${BASE_URL}/depth`, {
+    params: { symbol, limit },
+    signal,
+    timeout: 15000,
+  })
   return response.data
 }
 

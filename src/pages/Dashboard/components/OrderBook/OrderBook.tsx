@@ -34,6 +34,7 @@ export function OrderBook({ symbol, orderLimit = 17 }: OrderBookProps) {
 
   return (
     <div className="flex flex-col gap-4">
+      {isLoading && <p role="status">Synchronizing order book…</p>}
       <div className="flex flex-col gap-4 md:flex-row">
         <OrderList
           isLoading={!bids.length || isLoading}
