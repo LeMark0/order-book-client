@@ -1,183 +1,134 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { DepthUpdateMessage, EventTypes, SubscriptionTypes } from '@/api/types'
-import { useWebSocketContext } from '@/context/WebSocketContext'
-import { useGetDepthSnapshot } from '@/api/hooks'
+import { useEffect, useState } from 'react'
+import { fetchDepthSnapshot } from '@/api/rest'
+import { DepthUpdateMessage, EventTypes, OrderEntry } from '@/api/types'
+import { createWSConnection } from '@/api/ws'
 
-const IDLE_TIME = 3000
-
-type OrderBookState = {
-  bids: { [price: string]: string }
-  asks: { [price: string]: string }
-  lastUpdateId: number | null
-  lastEventTime: number | null
+type Book = {
+  symbol: string
+  bids: Record<string, string>
+  asks: Record<string, string>
+  lastUpdateId: number
+  lastEventTime: number
 }
 
-const emptyState = {
-  bids: {},
-  asks: {},
-  lastUpdateId: null,
-  lastEventTime: null,
+function updateLevels(levels: Record<string, string>, changes: OrderEntry[]) {
+  const next = { ...levels }
+  for (const [price, quantity] of changes) {
+    if (Number(quantity) === 0) delete next[price]
+    else next[price] = quantity
+  }
+  return next
+}
+
+function applyDepth(book: Book, event: DepthUpdateMessage): Book | null {
+  if (event.u <= book.lastUpdateId) return book
+  if (event.U > book.lastUpdateId + 1) return null
+
+  return {
+    symbol: book.symbol,
+    bids: updateLevels(book.bids, event.b),
+    asks: updateLevels(book.asks, event.a),
+    lastUpdateId: event.u,
+    lastEventTime: event.E,
+  }
 }
 
 export function useWatchOrderBookData(symbol: string | undefined) {
-  const { subscribe, onMessage } = useWebSocketContext()
+  const [published, publish] = useState<Book | null>(null)
+  const [now, setNow] = useState(Date.now)
 
-  console.log('useWatchOrderBookData.symbol: ', symbol)
-
-  const [orderBook, setOrderBook] = useState<OrderBookState>({ ...emptyState })
-  const [isIdle, setIsIdle] = useState(false)
-  const [isInitialized, setIsInitialized] = useState(false)
-  const bufferRef = useRef<DepthUpdateMessage[]>([])
-
-  const { data: snapshot, isLoading: isSnapshotLoading } = useGetDepthSnapshot(
-    symbol ?? '',
-  )
-
-  const subscribeForSymbol = useCallback(() => {
+  useEffect(() => {
+    publish(null)
     if (!symbol) return
 
-    subscribe({
-      symbol: symbol.toLowerCase(),
-      subscriptionType: SubscriptionTypes.Depth,
-      frequency: 1000,
-    })
-  }, [symbol, subscribe])
+    const pair = symbol
+    const socket = createWSConnection(pair.toLowerCase() + '@depth')
+    let book: Book | null = null
+    let pending: DepthUpdateMessage[] = []
+    let request: AbortController | undefined
+    let retry: ReturnType<typeof setTimeout> | undefined
+    let delay = 1000
 
-  const applyUpdate = useCallback((event: DepthUpdateMessage) => {
-    setOrderBook((prev) => {
-      if (prev.lastUpdateId && event.u <= prev.lastUpdateId) return prev
+    function scheduleRetry() {
+      retry = setTimeout(synchronize, delay)
+      delay = Math.min(delay * 2, 30000)
+    }
 
-      if (prev.lastUpdateId && event.U > prev.lastUpdateId + 1) {
-        console.error(`Missed updates: U=${event.U}, lastUpdateId=${prev.lastUpdateId}`)
-        bufferRef.current = []
-
-        return { ...emptyState }
-      }
-
-      const newBids = { ...prev.bids }
-      const newAsks = { ...prev.asks }
-
-      event.b.forEach(([price, qty]) => {
-        if (parseFloat(qty) === 0) {
-          delete newBids[price]
-
-          return
+    async function synchronize() {
+      const controller = new AbortController()
+      request = controller
+      try {
+        const snapshot = await fetchDepthSnapshot(pair, undefined, controller.signal)
+        if (controller.signal.aborted) return
+        let next: Book = {
+          symbol: pair,
+          bids: Object.fromEntries(snapshot.bids),
+          asks: Object.fromEntries(snapshot.asks),
+          lastUpdateId: snapshot.lastUpdateId,
+          lastEventTime: Date.now(),
         }
-
-        newBids[price] = qty
-      })
-
-      event.a.forEach(([price, qty]) => {
-        if (parseFloat(qty) === 0) {
-          delete newAsks[price]
-
-          return
+        for (const event of pending) {
+          const updated = applyDepth(next, event)
+          if (!updated) {
+            scheduleRetry()
+            return
+          }
+          next = updated
         }
-
-        newAsks[price] = qty
-      })
-
-      return {
-        ...prev,
-        bids: newBids,
-        asks: newAsks,
-        lastUpdateId: event.u,
-        lastEventTime: event.E,
+        pending = []
+        delay = 1000
+        book = next
+        publish(book)
+      } catch {
+        if (!controller.signal.aborted) scheduleRetry()
       }
-    })
+    }
+
+    function onMessage(message: MessageEvent) {
+      const event: DepthUpdateMessage = JSON.parse(message.data)
+      if (event.e !== EventTypes.DepthUpdate || event.s !== pair.toUpperCase()) return
+      if (book) {
+        book = applyDepth(book, event)
+        publish(book)
+        if (book) return
+        pending = [event]
+        void synchronize()
+      } else {
+        // A newer snapshot must bridge the retained suffix if recovery takes a long time.
+        if (pending.length >= 1000) pending = []
+        pending.push(event)
+      }
+    }
+
+    function reset() {
+      request?.abort()
+      clearTimeout(retry)
+      delay = 1000
+      pending = []
+      book = null
+      publish(null)
+    }
+
+    const onOpen = () => {
+      void synchronize()
+    }
+    socket.addEventListener('message', onMessage)
+    socket.addEventListener('open', onOpen)
+    socket.addEventListener('close', reset)
+    return () => {
+      socket.removeEventListener('message', onMessage)
+      socket.removeEventListener('open', onOpen)
+      socket.removeEventListener('close', reset)
+      reset()
+      socket.close()
+    }
+  }, [symbol])
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
   }, [])
 
-  const handleDepthMessage = useCallback(
-    (message: DepthUpdateMessage) => {
-      if (message.s.toLowerCase() === symbol?.toLowerCase()) {
-        if (!isInitialized) {
-          bufferRef.current.push(message)
-
-          return
-        }
-
-        applyUpdate(message)
-      }
-    },
-    [symbol, isInitialized, applyUpdate],
-  )
-
-  useEffect(
-    function initializeOrderBook() {
-      if (!symbol || !snapshot || isSnapshotLoading || isInitialized) return
-
-      const firstEventU = bufferRef.current.length > 0 ? bufferRef.current[0].U : null
-      if (firstEventU && snapshot.lastUpdateId < firstEventU) {
-        console.warn(
-          `Snapshot outdated: lastUpdateId=${snapshot.lastUpdateId}, first U=${firstEventU}`,
-        )
-        bufferRef.current = []
-      }
-
-      const bids = Object.fromEntries(snapshot.bids.map(([price, qty]) => [price, qty]))
-      const asks = Object.fromEntries(snapshot.asks.map(([price, qty]) => [price, qty]))
-
-      setOrderBook({
-        bids,
-        asks,
-        lastUpdateId: snapshot.lastUpdateId,
-        lastEventTime: null,
-      })
-
-      const validEvents = bufferRef.current.filter(
-        (event) => event.u > snapshot.lastUpdateId,
-      )
-      validEvents.forEach(applyUpdate)
-      bufferRef.current = []
-      setIsInitialized(true)
-    },
-    [symbol, snapshot, isSnapshotLoading, applyUpdate, isInitialized],
-  )
-
-  useEffect(
-    function manageSubscription() {
-      if (!symbol || !isInitialized) return
-
-      subscribeForSymbol()
-      const unsubscribe = onMessage(EventTypes.DepthUpdate, handleDepthMessage)
-
-      return () => {
-        unsubscribe()
-        setIsInitialized(false)
-      }
-    },
-    [symbol, isInitialized, subscribeForSymbol, handleDepthMessage, onMessage],
-  )
-
-  useEffect(
-    function resetOnSymbolChange() {
-      return () => {
-        setOrderBook({ bids: {}, asks: {}, lastUpdateId: null, lastEventTime: null })
-        bufferRef.current = []
-        setIsInitialized(false)
-      }
-    },
-    [symbol],
-  )
-
-  useEffect(
-    function checkIfIdle() {
-      const checkIdle = () => {
-        if (!orderBook.lastEventTime) {
-          setIsIdle(true)
-          return
-        }
-        const now = Date.now()
-        setIsIdle(now - orderBook.lastEventTime > IDLE_TIME)
-      }
-
-      checkIdle()
-      const interval = setInterval(checkIdle, 1000)
-
-      return () => clearInterval(interval)
-    },
-    [orderBook.lastEventTime],
-  )
-
-  return { data: orderBook, isIdle, isLoading: isSnapshotLoading, isInitialized }
+  const data = published?.symbol === symbol ? published : null
+  return { data, isIdle: !!data && now - data.lastEventTime > 3000, isLoading: !data }
 }
